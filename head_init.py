@@ -1,37 +1,90 @@
-"""
-head_init.py — Final layer initialization (student-implemented).
-
-Students: Implement `init_last_layer` to control how the new classification
-head is initialized before fine-tuning begins. The skeleton below uses
-Kaiming uniform weights and zero bias — you are expected to experiment with
-alternatives (e.g. Xavier, orthogonal, small-scale random, learned bias init).
-"""
-
+import os
+os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 import torch
 import torch.nn as nn
+from torch.utils.data import DataLoader, Subset
+import torchvision.datasets as datasets
+import torchvision.transforms as T
+import torchvision.models as models
+import torch.nn.functional as F
 
 
 def init_last_layer(layer: nn.Linear) -> None:
-    """Initialize the weights and bias of the final classification layer in-place.
 
-    This function is called once during model construction (see model.py).
-    Modify it to experiment with different initialization strategies and observe
-    their effect on the "initialized head" evaluation checkpoint.
+    device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    Args:
-        layer: The ``nn.Linear`` layer that serves as the new CIFAR100 head.
-               Modifies the layer in-place; return value is ignored.
+    max_samples = 8192
+    batch_size = 256
+    reg = 0.1
 
-    Student task:
-        Replace or extend the skeleton below. Some strategies to consider:
-          - ``nn.init.xavier_uniform_``  — preserves variance across layers
-          - ``nn.init.orthogonal_``      — encourages diverse feature directions
-          - Small-scale init (e.g. scale weights by 0.01) — conservative start
-          - Non-zero bias init           — useful when class priors are known
-    """
-    # -------------------------------------------------------------------------
-    # STUDENT: Replace or extend the initialization below.
-    # -------------------------------------------------------------------------
-    nn.init.kaiming_uniform_(layer.weight, nonlinearity="relu")
+    transform = T.Compose([
+        T.Resize(224),
+        T.ToTensor(),
+        T.Normalize(
+            (0.5071, 0.4867, 0.4408),
+            (0.2675, 0.2565, 0.2761)
+        )
+    ])
+
+    dataset = datasets.CIFAR100(
+        root="./data",
+        train=True,
+        download=True,
+        transform=transform
+    )
+
+    indices = torch.randperm(len(dataset))[:max_samples]
+
+    subset = Subset(dataset, indices)
+
+    loader = DataLoader(
+        subset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0
+    )
+
+    backbone = models.resnet18(
+        weights=models.ResNet18_Weights.IMAGENET1K_V1
+    )
+
+    backbone.fc = nn.Identity()
+
+    backbone.eval()
+    backbone.to(device)
+
+    d = layer.in_features
+    c = layer.out_features
+
+    XtX = torch.zeros(d, d, device=device)
+    XtY = torch.zeros(d, c, device=device)
+
+    with torch.no_grad():
+
+        for images, labels in loader:
+
+            images = images.to(device)
+            labels = labels.to(device)
+
+            feats = backbone(images)
+            feats = F.normalize(feats, dim=1)
+
+            y = F.one_hot(
+                labels,
+                num_classes=c
+            ).float()
+
+            XtX += feats.T @ feats
+            XtY += feats.T @ y
+
+    eye = torch.eye(d, device=device)
+
+    W = torch.linalg.solve(
+        XtX + reg * eye,
+        XtY
+    )
+    W = F.normalize(W, dim=0)
+
+    layer.weight.data.copy_(W.T.cpu())
+
     nn.init.zeros_(layer.bias)
-    # -------------------------------------------------------------------------

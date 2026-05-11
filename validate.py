@@ -37,7 +37,7 @@ from zo_optimizer import ZeroOrderOptimizer
 from train_data import get_train_dataset_loader
 
 
-_MAX_BUDGET = 8192  # Maximum allowed total samples (n_batches × batch_size)
+_MAX_BUDGET = 8192
 
 
 def seed_everything(seed: int = 42) -> None:

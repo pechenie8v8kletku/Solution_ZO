@@ -19,7 +19,6 @@ Key design points
   derived from scalar loss values obtained by calling ``loss_fn()``.
 """
 
-from __future__ import annotations
 
 import math
 from typing import Callable
@@ -62,14 +61,16 @@ class ZeroOrderOptimizer:
     def __init__(
         self,
         model: nn.Module,
-        lr: float = 1e-3,
-        eps: float = 1e-3,
+        lr: float = 0.0001,
+        eps: float = 0.001,
         perturbation_mode: str = "gaussian",
     ) -> None:
         self.model = model
         self.lr = lr
         self.eps = eps
-
+        self.momentum = 0.9
+        self.velocity = {}
+        self.last_z = None
         if perturbation_mode not in ("gaussian", "uniform"):
             raise ValueError(
                 f"perturbation_mode must be 'gaussian' or 'uniform', "
@@ -87,7 +88,7 @@ class ZeroOrderOptimizer:
         # You can also update self.layer_names inside .step() to implement
         # a dynamic schedule (e.g. gradually unfreeze deeper layers).
         # ------------------------------------------------------------------
-        self.layer_names: list[str] = ["fc.weight", "fc.bias"]
+        self.layer_names: list[str] = ["fc.bias"]
         # ------------------------------------------------------------------
 
     # ------------------------------------------------------------------
@@ -126,73 +127,78 @@ class ZeroOrderOptimizer:
         Returns:
             A tensor of the same shape as ``param``, normalised to unit L2 norm.
         """
-        if self.perturbation_mode == "gaussian":
-            u = torch.randn_like(param)
-        else:  # uniform
-            u = torch.rand_like(param) * 2.0 - 1.0
-
-        norm = u.norm()
-        if norm > 0:
-            u = u / norm
-        return u
+        # if self.perturbation_mode == "gaussian":
+        #     u = torch.randn_like(param)
+        # else:
+        #     u = torch.sign(torch.randn_like(param))
+        #
+        # norm = u.norm()
+        # if norm > 0:
+        #     u = u / norm
+        return torch.sign(torch.randn_like(param))
 
     def _estimate_grad(
         self,
         loss_fn: Callable[[], float],
         params: dict[str, nn.Parameter],
+        loss_before: float,
     ) -> dict[str, torch.Tensor]:
-        """Estimate a pseudo-gradient for each active parameter.
+        """Estimate pseudo-gradients for all active parameters.
 
-        Skeleton: 2-point central-difference estimator.
-        For each active parameter ``p`` independently:
-            1. Sample a random unit vector ``u`` of the same shape as ``p``.
-            2. Evaluate  f_plus  = loss_fn() with ``p ← p + eps * u``
-            3. Evaluate  f_minus = loss_fn() with ``p ← p - eps * u``
-            4. Restore ``p`` to its original value.
-            5. Pseudo-gradient ← ``(f_plus - f_minus) / (2 * eps) * u``
-
-        This is an unbiased estimator of the directional derivative along ``u``
-        scaled back to parameter space.
+        For fc.bias  — exact coordinate-wise finite differences (2·C evals).
+        For fc.weight — SPSA with a single random direction (2 evals).
 
         Args:
-            loss_fn: Callable that evaluates the objective on the current batch
-                     and returns a scalar ``float``. May be called multiple
-                     times; each call must use the *same* batch.
-            params:  Dict of active parameter name → tensor (from
-                     ``_active_params``).
+            loss_fn:     Closure returning scalar loss on the fixed batch.
+            params:      Dict of active parameter name → tensor.
+            loss_before: Loss evaluated before any perturbation (unused here,
+                         kept for API compatibility).
 
         Returns:
-            Dict mapping each parameter name to its estimated pseudo-gradient
-            tensor (same shape as the parameter).
-
-        Student task:
-            Replace this with a more efficient or accurate estimator:
+            Dict mapping parameter name → pseudo-gradient tensor of the same
+            shape as the parameter.
         """
-        # ------------------------------------------------------------------
-        # STUDENT: Replace or extend the gradient estimation below.
-        # ------------------------------------------------------------------
         grads: dict[str, torch.Tensor] = {}
 
-        with torch.no_grad():
-            for name, param in params.items():
-                u = self._sample_direction(param)
+        # --- fc.bias: coordinate descent (2·C forward passes) ---
+        if "fc.bias" in params:
+            bias = params["fc.bias"]
+            b = bias.data
+            C = b.shape[0]
+            grad_b = torch.zeros_like(b)
 
-                # f(x + eps * u)
-                param.data.add_(self.eps * u)
+            for i in range(C):
+                orig = b[i].item()
+
+                b[i] = orig + self.eps
                 f_plus = loss_fn()
 
-                # f(x - eps * u)  — restore then subtract
-                param.data.sub_(2.0 * self.eps * u)
+                b[i] = orig - self.eps
                 f_minus = loss_fn()
 
-                # Restore original value
-                param.data.add_(self.eps * u)
+                b[i] = orig  # restore
 
-                grad_estimate = ((f_plus - f_minus) / (2.0 * self.eps)) * u
-                grads[name] = grad_estimate
+                grad_b[i] = (f_plus - f_minus) / (2.0 * self.eps)
+
+            grads["fc.bias"] = grad_b
+
+        # --- fc.weight: SPSA (2 forward passes) ---
+        if "fc.weight" in params:
+            weight = params["fc.weight"]
+            u = self._sample_direction(weight)
+
+            weight.data.add_(u, alpha=self.eps)
+            f_plus = loss_fn()
+
+            weight.data.add_(u, alpha=-2.0 * self.eps)
+            f_minus = loss_fn()
+
+            weight.data.add_(u, alpha=self.eps)  # restore
+
+            coef = (f_plus - f_minus) / (2.0 * self.eps)
+            grads["fc.weight"] = coef * u
 
         return grads
-        # ------------------------------------------------------------------
 
     def _update_params(
         self,
@@ -201,27 +207,27 @@ class ZeroOrderOptimizer:
     ) -> None:
         """Apply the estimated pseudo-gradients to the active parameters.
 
-        Skeleton: vanilla gradient *descent* step (minimising the loss).
-            ``p ← p - lr * grad``
+        Uses SGD with momentum:
+            v ← β·v + (1-β)·grad
+            p ← p - lr·v
 
         Args:
             params: Dict of active parameter name → tensor.
             grads:  Dict of pseudo-gradient name → tensor (same keys as
                     ``params``).
-
-        Student task:
-            Replace with a more sophisticated update rule, e.g.:
-              - Momentum: accumulate an exponential moving average of gradients.
-              - Adam-style: maintain first and second moment estimates.
-              - Clipped update: ``p ← p - lr * clip(grad, max_norm)``.
         """
-        # ------------------------------------------------------------------
-        # STUDENT: Replace or extend the parameter update below.
-        # ------------------------------------------------------------------
         with torch.no_grad():
             for name, param in params.items():
-                param.data.sub_(self.lr * grads[name])
-        # ------------------------------------------------------------------
+                if name not in grads:
+                    continue
+
+                if name not in self.velocity:
+                    self.velocity[name] = torch.zeros_like(param.data)
+
+                v = self.velocity[name]
+                v.mul_(self.momentum).add_(grads[name], alpha=1.0 - self.momentum)
+
+                param.data.add_(v, alpha=-self.lr)
 
     # ------------------------------------------------------------------
     # Public API
@@ -251,12 +257,7 @@ class ZeroOrderOptimizer:
             budget, so prefer estimators that minimise the number of calls.
         """
         params = self._active_params()
-
-        # Record the loss before any perturbation.
-        with torch.no_grad():
-            loss_before = loss_fn()
-
-        grads = self._estimate_grad(loss_fn, params)
+        loss_before = loss_fn()
+        grads = self._estimate_grad(loss_fn, params, loss_before)
         self._update_params(params, grads)
-
-        return float(loss_before)
+        return loss_before
